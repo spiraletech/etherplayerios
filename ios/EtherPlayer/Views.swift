@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import PhotosUI
 
 struct RootView: View {
     @EnvironmentObject var model: PlayerModel
@@ -380,6 +381,10 @@ struct SettingsView: View {
     @EnvironmentObject var store: LibraryStore
     @State private var draft: EPTrack?
     @State private var importingArtwork = false
+    @State private var choosingPhoto = false
+    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var artworkTargetID: UUID?
+    @State private var loadingPhoto = false
 
     var body: some View {
         ScrollView {
@@ -392,9 +397,29 @@ struct SettingsView: View {
 
                 if var active = draft {
                     VStack(spacing: 12) {
-                        TrackArtwork(url: store.artworkURL(for: active), size: 170)
-                        Button("CHOOSE ARTWORK") { importingArtwork = true }
-                            .buttonStyle(GoldCapsuleButtonStyle())
+                        TrackArtwork(url: store.track(id: active.id).flatMap { store.artworkURL(for: $0) }, size: 170)
+                        Menu {
+                            Button("Photo Library", systemImage: "photo.on.rectangle") {
+                                artworkTargetID = active.id
+                                choosingPhoto = true
+                            }
+                            Button("Browse Files", systemImage: "folder") {
+                                artworkTargetID = active.id
+                                importingArtwork = true
+                            }
+                        } label: {
+                            Text("CHOOSE ARTWORK")
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18).padding(.vertical, 12)
+                                .background(EPTheme.panel).clipShape(Capsule())
+                                .overlay(Capsule().stroke(EPTheme.border, lineWidth: 1))
+                        }
+                        .disabled(loadingPhoto)
+                        if loadingPhoto { ProgressView().tint(EPTheme.gold) }
+                        Text("AUTO FIT // ORIGINAL PROPORTIONS")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(EPTheme.muted)
                     }
                     .frame(maxWidth: .infinity)
 
@@ -429,8 +454,22 @@ struct SettingsView: View {
         .onAppear { draft = model.editingTrack }
         .onChange(of: model.editingTrackID) { _, _ in draft = model.editingTrack }
         .fileImporter(isPresented: $importingArtwork, allowedContentTypes: [.image], allowsMultipleSelection: false) { result in
-            guard case .success(let urls) = result, let url = urls.first, let id = draft?.id else { return }
+            guard case .success(let urls) = result, let url = urls.first, let id = artworkTargetID else { return }
             model.importArtwork(url, for: id)
+        }
+        .photosPicker(isPresented: $choosingPhoto, selection: $selectedPhoto, matching: .images)
+        .onChange(of: selectedPhoto) { _, item in
+            guard let item, let id = artworkTargetID else { return }
+            loadingPhoto = true
+            Task { @MainActor in
+                defer { loadingPhoto = false; selectedPhoto = nil }
+                do {
+                    guard let data = try await item.loadTransferable(type: Data.self) else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    model.importArtwork(data, for: id)
+                } catch { model.playbackError = "Photo unavailable. " + error.localizedDescription }
+            }
         }
     }
 

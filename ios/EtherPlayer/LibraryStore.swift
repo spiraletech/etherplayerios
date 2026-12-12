@@ -231,20 +231,34 @@ final class LibraryStore: ObservableObject {
         }
     }
 
-    func importArtwork(url: URL, for trackID: UUID) {
-        guard let idx = index(of: trackID) else { return }
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        do {
-            let ext = url.pathExtension.isEmpty ? "png" : url.pathExtension
-            let name = "\(trackID.uuidString).\(ext)"
-            let destination = artworkDirectory.appendingPathComponent(name)
+    func importArtwork(url: URL, for trackID: UUID) throws {
+        let lease = EPFileLease(url: url)
+        let normalized = try lease.coordinatedRead { try ArtworkFitter.normalize(url: $0) }
+        try saveArtwork(normalized, for: trackID)
+    }
+
+    func importArtwork(data: Data, for trackID: UUID) throws {
+        try saveArtwork(ArtworkFitter.normalize(data: data), for: trackID)
+    }
+
+    private func saveArtwork(_ data: Data, for trackID: UUID) throws {
+        guard let idx = index(of: trackID) else { throw CocoaError(.fileNoSuchFile) }
+        let previous = tracks[idx].artworkFilename
+        let name = "\(trackID.uuidString)-\(UUID().uuidString).jpg"
+        let destination = artworkDirectory.appendingPathComponent(name)
+        try data.write(to: destination, options: .atomic)
+        tracks[idx].artworkFilename = name
+        guard save() else {
+            tracks[idx].artworkFilename = previous
             try? fileManager.removeItem(at: destination)
-            try fileManager.copyItem(at: url, to: destination)
-            tracks[idx].artworkFilename = name
-            save()
-        } catch {
-            print("EtherPlayer artwork import failed: \(error)")
+            throw CocoaError(.fileWriteUnknown)
+        }
+        // Only remove an old app-owned artwork derivative after the new
+        // metadata snapshot has been successfully committed.
+        if let previous, previous != name,
+           !tracks.contains(where: { $0.artworkFilename == previous }),
+           URL(fileURLWithPath: previous).lastPathComponent == previous {
+            try? fileManager.removeItem(at: artworkDirectory.appendingPathComponent(previous))
         }
     }
 
@@ -329,13 +343,16 @@ final class LibraryStore: ObservableObject {
         save()
     }
 
-    func save() {
+    @discardableResult
+    func save() -> Bool {
         let snapshot = Snapshot(tracks: tracks, queue: queue, selectedTrackID: selectedTrackID, queueSchema: 1, linkedFolders: linkedFolders)
         do {
             let data = try JSONEncoder().encode(snapshot)
             try data.write(to: snapshotURL, options: .atomic)
+            return true
         } catch {
             print("EtherPlayer library save failed: \(error)")
+            return false
         }
     }
 

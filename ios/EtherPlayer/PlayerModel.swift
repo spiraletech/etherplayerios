@@ -123,8 +123,17 @@ final class PlayerModel: ObservableObject {
     }
 
     func importArtwork(_ url: URL, for id: UUID) {
-        store.importArtwork(url: url, for: id)
-        if store.selectedTrackID == id { updateNowPlaying() }
+        do {
+            try store.importArtwork(url: url, for: id)
+            if store.selectedTrackID == id { updateNowPlaying() }
+        } catch { playbackError = "Artwork could not be imported. " + error.localizedDescription }
+    }
+
+    func importArtwork(_ data: Data, for id: UUID) {
+        do {
+            try store.importArtwork(data: data, for: id)
+            if store.selectedTrackID == id { updateNowPlaying() }
+        } catch { playbackError = "Photo could not be imported. " + error.localizedDescription }
     }
 
     func updateNowPlaying() {

@@ -137,10 +137,19 @@ struct TrackArtwork: View {
     var body: some View {
         Group {
             if let url, let image = UIImage(contentsOfFile: url.path) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .background(Color.white.opacity(0.04))
+                ZStack {
+                    Color.black
+                    // Legacy non-square artwork also receives a compensating
+                    // backdrop without rewriting the existing image on disk.
+                    if abs(image.size.width - image.size.height) > 0.5 {
+                        Image(uiImage: image).resizable().scaledToFill()
+                            .frame(width: size, height: size)
+                            .clipped().blur(radius: size * 0.035)
+                            .overlay(Color.black.opacity(0.32))
+                    }
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .frame(width: size, height: size)
+                }
             } else {
                 ZStack {
                     Color.black

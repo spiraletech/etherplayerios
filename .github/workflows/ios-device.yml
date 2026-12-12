@@ -25,12 +25,16 @@ jobs:
           /tmp/etherplayer-envelope-tests
       - name: Test library and transport regression cases
         run: |
-          swiftc -swift-version 5 ios/EtherPlayer/Models.swift ios/EtherPlayer/FileAccess.swift ios/EtherPlayer/LibraryStore.swift ios/tests/LibraryTransportTests.swift -o /tmp/etherplayer-transport-tests
+          swiftc -swift-version 5 ios/EtherPlayer/Models.swift ios/EtherPlayer/FileAccess.swift ios/EtherPlayer/ArtworkFitter.swift ios/EtherPlayer/LibraryStore.swift ios/tests/LibraryTransportTests.swift -o /tmp/etherplayer-transport-tests
           /tmp/etherplayer-transport-tests
       - name: Test bounded spectrum feed
         run: |
           swiftc -swift-version 5 ios/EtherPlayer/SpectrumFeed.swift ios/tests/SpectrumFeedTests.swift -o /tmp/etherplayer-feed-tests
           /tmp/etherplayer-feed-tests
+      - name: Test artwork fitting and image encoding
+        run: |
+          swiftc -swift-version 5 ios/EtherPlayer/ArtworkFitter.swift ios/tests/ArtworkFitterTests.swift -o /tmp/etherplayer-artwork-tests
+          /tmp/etherplayer-artwork-tests
       - name: Compile unsigned iPhone app
         run: |
           set -euo pipefail
