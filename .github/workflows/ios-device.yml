@@ -28,9 +28,21 @@ jobs:
           set -euo pipefail
           APP=ios/build/Build/Products/Release-iphoneos/EtherPlayer.app
           test -f "$APP/EtherPlayer"
-          xcrun lipo -verify_arch arm64 "$APP/EtherPlayer"
+          xcrun lipo "$APP/EtherPlayer" -verify_arch arm64
           xcrun vtool -show-build "$APP/EtherPlayer" | tee device-platform.txt
-          grep -Eq 'platform[[:space:]]+IOS$' device-platform.txt
+          grep -Eq '^[[:space:]]*platform[[:space:]]+IOS[[:space:]]*
+          mkdir -p staging/Payload dist
+          ditto "$APP" staging/Payload/EtherPlayer.app
+          (cd staging && /usr/bin/zip -qry ../dist/EtherPlayer-iOS-arm64-unsigned.ipa Payload)
+          unzip -t dist/EtherPlayer-iOS-arm64-unsigned.ipa
+          shasum -a 256 dist/EtherPlayer-iOS-arm64-unsigned.ipa > dist/SHA256.txt
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: EtherPlayer-iOS-arm64-unsigned
+          path: dist/
+          if-no-files-found: error
+ device-platform.txt
           mkdir -p staging/Payload dist
           ditto "$APP" staging/Payload/EtherPlayer.app
           (cd staging && /usr/bin/zip -qry ../dist/EtherPlayer-iOS-arm64-unsigned.ipa Payload)
