@@ -19,6 +19,10 @@ jobs:
           bash ios/tools/make_icons.sh
           cd ios
           xcodegen generate
+      - name: Test Scalpel-style spectrum envelope
+        run: |
+          swiftc ios/EtherPlayer/SpectrumEnvelope.swift ios/tests/SpectrumEnvelopeTests.swift -o /tmp/etherplayer-envelope-tests
+          /tmp/etherplayer-envelope-tests
       - name: Compile unsigned iPhone app
         run: |
           set -euo pipefail

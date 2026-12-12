@@ -237,14 +237,7 @@ final class AudioEngine: ObservableObject {
             guard let self else { return }
             let next = self.analyzer.analyze(buffer)
             let elapsed = min(0.25, max(0.001, Double(buffer.frameLength) / max(1, buffer.format.sampleRate)))
-            let attack = Float(1 - exp(-elapsed / 0.008))
-            let release = Float(1 - exp(-elapsed / 0.055))
-            for i in next.indices {
-                let target = next[i].isFinite ? min(1, max(0, next[i])) : 0
-                let blend = target > self.tapSpectrum[i] ? attack : release
-                let value = self.tapSpectrum[i] + (target - self.tapSpectrum[i]) * blend
-                self.tapSpectrum[i] = value < 0.001 ? 0 : value
-            }
+            SpectrumEnvelope.update(&self.tapSpectrum, target: next, elapsed: elapsed)
             self.spectrumMailbox.submit(self.tapSpectrum) { [weak self] latest in
                 guard let self, latest != self.bands else { return }
                 self.bands = latest
