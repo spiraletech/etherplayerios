@@ -189,13 +189,21 @@ final class AudioEngine: ObservableObject {
         mixer.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, _ in
             guard let self else { return }
             let next = self.analyzer.analyze(buffer)
+            // Time-based ballistics are independent of sample rate / tap buffer size.
+            let elapsed = min(0.20, max(0.005, Double(buffer.frameLength) / max(1, buffer.format.sampleRate)))
+            let attack = Float(1 - exp(-elapsed / 0.035))
+            let release = Float(1 - exp(-elapsed / 0.150))
             DispatchQueue.main.async {
                 guard self.bands.count == next.count else { self.bands = next; return }
+                var smoothed = self.bands
                 for i in next.indices {
-                    let rising = next[i] > self.bands[i]
-                    let blend: Float = rising ? 0.58 : 0.18
-                    self.bands[i] += (next[i] - self.bands[i]) * blend
+                    let target = next[i].isFinite ? min(1, max(0, next[i])) : 0
+                    let blend = target > smoothed[i] ? attack : release
+                    let value = smoothed[i] + (target - smoothed[i]) * blend
+                    smoothed[i] = value < 0.001 ? 0 : value
                 }
+                // Publish one coherent snapshot, never 72 intermediate arrays.
+                if smoothed != self.bands { self.bands = smoothed }
             }
         }
     }

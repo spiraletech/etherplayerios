@@ -23,25 +23,87 @@ extension View {
     func epPanel(radius: CGFloat = 24) -> some View { modifier(EPPanelModifier(radius: radius)) }
 }
 
+// A fixed-size animatable vector keeps all 72 FFT bands on one display timeline.
+private struct SpectrumFrame: VectorArithmetic {
+    static let count = 72
+    var values: [Double]
+
+    init(_ bands: [Float]) {
+        values = (0..<Self.count).map { i in
+            guard i < bands.count, bands[i].isFinite else { return 0 }
+            return Double(min(1, max(0, bands[i])))
+        }
+    }
+
+    private init(values: [Double]) { self.values = values }
+
+    static var zero: Self {
+        Self(values: Array(repeating: 0, count: Self.count))
+    }
+
+    static func + (lhs: Self, rhs: Self) -> Self {
+        Self(values: zip(lhs.values, rhs.values).map { $0.0 + $0.1 })
+    }
+
+    static func - (lhs: Self, rhs: Self) -> Self {
+        Self(values: zip(lhs.values, rhs.values).map { $0.0 - $0.1 })
+    }
+
+    mutating func scale(by rhs: Double) {
+        for i in values.indices { values[i] *= rhs }
+    }
+
+    var magnitudeSquared: Double {
+        values.reduce(0) { $0 + $1 * $1 }
+    }
+}
+
+private struct SpectrumCanvas: View, Animatable {
+    var spectrum: SpectrumFrame
+    let compact: Bool
+    @Environment(\.displayScale) private var displayScale
+
+    var animatableData: SpectrumFrame {
+        get { spectrum }
+        set { spectrum = newValue }
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            guard size.width > 0, size.height > 0 else { return }
+            let scale = max(1, displayScale)
+            let pixel = 1 / scale
+            let slot = size.width / CGFloat(SpectrumFrame.count)
+            let gap = min(slot * 0.25, pixel * (compact ? 1 : 2))
+            var path = Path()
+            for i in spectrum.values.indices {
+                let value = spectrum.values[i]
+                guard value.isFinite else { continue }
+                let left = (CGFloat(i) * slot * scale).rounded() / scale
+                let end = (CGFloat(i + 1) * slot * scale).rounded() / scale
+                let width = min(size.width - left, end - left - gap)
+                guard width > 0 else { continue }
+                let normalized = CGFloat(min(1, max(0, value)))
+                let height = min(size.height, max(pixel * 2, normalized * size.height))
+                let rect = CGRect(x: left, y: size.height - height, width: width, height: height)
+                let radius = min(width / 2, height / 2, compact ? pixel : pixel * 2)
+                path.addRoundedRect(in: rect, cornerSize: CGSize(width: radius, height: radius))
+            }
+            context.fill(path, with: .color(EPTheme.gold))
+        }
+        .clipped()
+    }
+}
+
 struct FrequencyBars: View {
     let bands: [Float]
     var compact = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        GeometryReader { geo in
-            let spacing: CGFloat = compact ? 1 : 1.5
-            let count = max(1, bands.count)
-            let width = max(1, (geo.size.width - spacing * CGFloat(count - 1)) / CGFloat(count))
-            HStack(alignment: .bottom, spacing: spacing) {
-                ForEach(Array(bands.enumerated()), id: \.offset) { _, value in
-                    RoundedRectangle(cornerRadius: width > 2 ? 1 : 0.4)
-                        .fill(EPTheme.gold)
-                        .frame(width: width, height: max(2, geo.size.height * CGFloat(0.05 + value * 0.95)))
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        }
-        .accessibilityLabel("Live frequency analyzer")
+        SpectrumCanvas(spectrum: SpectrumFrame(bands), compact: compact)
+            .animation(reduceMotion ? nil : .linear(duration: 0.065), value: bands)
+            .accessibilityLabel("Live frequency analyzer")
     }
 }
 

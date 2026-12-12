@@ -38,7 +38,7 @@ struct RootView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text("ETHERPLAYER")
                     .font(.system(size: 20, weight: .black, design: .rounded))
-                Text("v0.1 // iOS")
+                Text("v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.1") // iOS")
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundStyle(EPTheme.muted)
             }
