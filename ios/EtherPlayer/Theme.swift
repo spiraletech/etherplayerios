@@ -23,87 +23,110 @@ extension View {
     func epPanel(radius: CGFloat = 24) -> some View { modifier(EPPanelModifier(radius: radius)) }
 }
 
-// A fixed-size animatable vector keeps all 72 FFT bands on one display timeline.
-private struct SpectrumFrame: VectorArithmetic {
-    static let count = 72
-    var values: [Double]
+// Only this native view is redrawn by display refresh. No FFT-driven
+// SwiftUI layout invalidations and no implicit animation restarts.
+final class SpectrumDisplayView: UIView {
+    private let bars = CAShapeLayer()
+    private var link: CADisplayLink?
+    private var lastTime: CFTimeInterval = 0
+    private var shown = [Float](repeating: 0, count: 72)
+    private var latest = [Float](repeating: 0, count: 72)
+    var feed: SpectrumFeed
+    var compact: Bool
 
-    init(_ bands: [Float]) {
-        values = (0..<Self.count).map { i in
-            guard i < bands.count, bands[i].isFinite else { return 0 }
-            return Double(min(1, max(0, bands[i])))
+    private final class ClockTarget: NSObject {
+        weak var view: SpectrumDisplayView?
+        init(_ view: SpectrumDisplayView) { self.view = view }
+        @objc func tick(_ link: CADisplayLink) { view?.tick(link) }
+    }
+
+    init(feed: SpectrumFeed, compact: Bool) {
+        self.feed = feed
+        self.compact = compact
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        isAccessibilityElement = true
+        accessibilityLabel = "Live frequency analyzer"
+        bars.fillColor = UIColor(red: 0.96, green: 0.76, blue: 0.20, alpha: 1).cgColor
+        layer.addSublayer(bars)
+        clipsToBounds = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("Use init(feed:compact:)") }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        link?.invalidate()
+        link = nil
+        lastTime = 0
+        guard let window else { return }
+        let clock = CADisplayLink(target: ClockTarget(self), selector: #selector(ClockTarget.tick(_:)))
+        let maximum = Float(window.screen.maximumFramesPerSecond)
+        clock.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maximum),
+                                                         maximum: maximum, preferred: maximum)
+        clock.add(to: .main, forMode: .common)
+        link = clock
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bars.frame = bounds
+        bars.contentsScale = window?.screen.scale ?? contentScaleFactor
+        CATransaction.commit()
+        render()
+    }
+
+    private func tick(_ clock: CADisplayLink) {
+        let dt = lastTime > 0 ? clock.timestamp - lastTime : clock.duration
+        lastTime = clock.timestamp
+        latest = feed.read(now: ProcessInfo.processInfo.systemUptime, previous: latest)
+        let before = shown
+        // Preserve Scalpel's 180 ms release at the display clock, not tap cadence.
+        SpectrumEnvelope.update(&shown, target: latest, elapsed: dt)
+        if before != shown { render() }
+    }
+
+    private func render() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let scale = max(1, bars.contentsScale)
+        let pixel = 1 / scale
+        let slot = bounds.width / 72
+        let gap = min(slot * 0.25, pixel * (compact ? 1 : 2))
+        let path = CGMutablePath()
+        for i in shown.indices {
+            let left = (CGFloat(i) * slot * scale).rounded() / scale
+            let end = (CGFloat(i + 1) * slot * scale).rounded() / scale
+            let width = min(bounds.width - left, end - left - gap)
+            guard width > 0 else { continue }
+            let height = min(bounds.height, max(pixel * 2, CGFloat(shown[i]) * bounds.height))
+            let radius = min(width / 2, height / 2, compact ? pixel : pixel * 2)
+            path.addRoundedRect(in: CGRect(x: left, y: bounds.height - height, width: width, height: height),
+                                cornerWidth: radius, cornerHeight: radius)
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bars.path = path
+        CATransaction.commit()
     }
 
-    private init(values: [Double]) { self.values = values }
-
-    static var zero: Self {
-        Self(values: Array(repeating: 0, count: Self.count))
-    }
-
-    static func + (lhs: Self, rhs: Self) -> Self {
-        Self(values: zip(lhs.values, rhs.values).map { $0.0 + $0.1 })
-    }
-
-    static func - (lhs: Self, rhs: Self) -> Self {
-        Self(values: zip(lhs.values, rhs.values).map { $0.0 - $0.1 })
-    }
-
-    mutating func scale(by rhs: Double) {
-        for i in values.indices { values[i] *= rhs }
-    }
-
-    var magnitudeSquared: Double {
-        values.reduce(0) { $0 + $1 * $1 }
-    }
+    deinit { link?.invalidate() }
 }
 
-private struct SpectrumCanvas: View, Animatable {
-    var spectrum: SpectrumFrame
-    let compact: Bool
-    @Environment(\.displayScale) private var displayScale
-
-    var animatableData: SpectrumFrame {
-        get { spectrum }
-        set { spectrum = newValue }
-    }
-
-    var body: some View {
-        Canvas { context, size in
-            guard size.width > 0, size.height > 0 else { return }
-            let scale = max(1, displayScale)
-            let pixel = 1 / scale
-            let slot = size.width / CGFloat(SpectrumFrame.count)
-            let gap = min(slot * 0.25, pixel * (compact ? 1 : 2))
-            var path = Path()
-            for i in spectrum.values.indices {
-                let value = spectrum.values[i]
-                guard value.isFinite else { continue }
-                let left = (CGFloat(i) * slot * scale).rounded() / scale
-                let end = (CGFloat(i + 1) * slot * scale).rounded() / scale
-                let width = min(size.width - left, end - left - gap)
-                guard width > 0 else { continue }
-                let normalized = CGFloat(min(1, max(0, value)))
-                let height = min(size.height, max(pixel * 2, normalized * size.height))
-                let rect = CGRect(x: left, y: size.height - height, width: width, height: height)
-                let radius = min(width / 2, height / 2, compact ? pixel : pixel * 2)
-                path.addRoundedRect(in: rect, cornerSize: CGSize(width: radius, height: radius))
-            }
-            context.fill(path, with: .color(EPTheme.gold))
-        }
-        .clipped()
-    }
-}
-
-struct FrequencyBars: View {
-    let bands: [Float]
+struct FrequencyBars: UIViewRepresentable {
+    let feed: SpectrumFeed
     var compact = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    var body: some View {
-        SpectrumCanvas(spectrum: SpectrumFrame(bands), compact: compact)
-            .animation(reduceMotion ? nil : .linear(duration: 0.012), value: bands)
-            .accessibilityLabel("Live frequency analyzer")
+    func makeUIView(context: Context) -> SpectrumDisplayView {
+        SpectrumDisplayView(feed: feed, compact: compact)
+    }
+
+    func updateUIView(_ view: SpectrumDisplayView, context: Context) {
+        view.feed = feed
+        view.compact = compact
     }
 }
 

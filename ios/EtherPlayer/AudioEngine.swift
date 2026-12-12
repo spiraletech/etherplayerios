@@ -21,24 +21,22 @@ final class FFTAnalyzer {
         if let setup { vDSP_destroy_fftsetup(setup) }
     }
 
-    func analyze(_ buffer: AVAudioPCMBuffer) -> [Float] {
-        guard let setup, let channel = buffer.floatChannelData?[0] else {
+    func analyze(_ input: [Float], count: Int, rate: Double) -> [Float] {
+        guard let setup else {
             return [Float](repeating: 0, count: 72)
         }
 
         // Keep the original 2048-point frequency resolution while accepting
         // smaller hops. If the OS delivers a larger buffer, use its newest samples.
-        let rate = buffer.format.sampleRate
         if previousRate != rate {
             history = [Float](repeating: 0, count: size)
             writeIndex = 0
             previousRate = rate
         }
-        let count = Int(buffer.frameLength)
         guard count > 0 else { return [Float](repeating: 0, count: 72) }
         let start = max(0, count - size)
         for i in start..<count {
-            history[writeIndex] = channel[i * buffer.stride]
+            history[writeIndex] = input[i]
             writeIndex = (writeIndex + 1) & (size - 1)
         }
         var samples = [Float](repeating: 0, count: size)
@@ -84,37 +82,11 @@ final class FFTAnalyzer {
     }
 }
 
-// Latest-frame mailbox: bounded UI work, no waiting on the audio tap.
-// A contended write may drop a visual frame; it never blocks playback.
-private final class SpectrumMailbox {
-    private let lock = NSLock()
-    private var latest: [Float]?
-    private var scheduled = false
-
-    func submit(_ frame: [Float], deliver: @escaping ([Float]) -> Void) {
-        guard lock.try() else { return }
-        latest = frame
-        let needsDispatch = !scheduled
-        scheduled = true
-        lock.unlock()
-        guard needsDispatch else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let frame = self.latest
-            self.latest = nil
-            self.scheduled = false
-            self.lock.unlock()
-            if let frame { deliver(frame) }
-        }
-    }
-}
-
 final class AudioEngine: ObservableObject {
     @Published private(set) var isPlaying = false
     @Published private(set) var position: Double = 0
     @Published private(set) var duration: Double = 0
-    @Published private(set) var bands: [Float] = [Float](repeating: 0, count: 72)
+    let spectrum = SpectrumFeed()
     @Published var volume: Float = 0.82 {
         didSet { player.volume = volume }
     }
@@ -123,10 +95,7 @@ final class AudioEngine: ObservableObject {
 
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
-    private let analyzer = FFTAnalyzer()
-    private let spectrumMailbox = SpectrumMailbox()
-    // Owned by the serial audio tap, never read or written by the UI.
-    private var tapSpectrum = [Float](repeating: 0, count: 72)
+    private lazy var spectrumWorker = SpectrumWorker(feed: spectrum)
     private var file: AVAudioFile?
     private var startFrame: AVAudioFramePosition = 0
     private var sampleRate: Double = 44_100
@@ -147,6 +116,7 @@ final class AudioEngine: ObservableObject {
     deinit {
         timer?.invalidate()
         engine.mainMixerNode.removeTap(onBus: 0)
+        spectrumWorker.stop()
         engine.stop()
     }
 
@@ -241,16 +211,11 @@ final class AudioEngine: ObservableObject {
     }
 
     private func installAnalyzerTap() {
-        let mixer = engine.mainMixerNode
-        mixer.installTap(onBus: 0, bufferSize: 512, format: nil) { [weak self] buffer, _ in
-            guard let self else { return }
-            let next = self.analyzer.analyze(buffer)
-            let elapsed = min(0.25, max(0.001, Double(buffer.frameLength) / max(1, buffer.format.sampleRate)))
-            SpectrumEnvelope.update(&self.tapSpectrum, target: next, elapsed: elapsed)
-            self.spectrumMailbox.submit(self.tapSpectrum) { [weak self] latest in
-                guard let self, latest != self.bands else { return }
-                self.bands = latest
-            }
+        let worker = spectrumWorker
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 512, format: nil) { buffer, _ in
+            guard let channel = buffer.floatChannelData?[0] else { return }
+            worker.submit(channel, count: Int(buffer.frameLength), stride: buffer.stride,
+                          rate: buffer.format.sampleRate)
         }
     }
 

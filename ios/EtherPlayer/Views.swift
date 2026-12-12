@@ -134,7 +134,7 @@ struct HeroView: View {
                     .font(.system(size: 12, weight: .medium, design: .rounded))
                     .foregroundStyle(EPTheme.muted)
 
-                FrequencyBars(bands: audio.bands)
+                FrequencyBars(feed: audio.spectrum)
                     .frame(height: 82)
                     .padding(.horizontal, 10)
 
@@ -158,7 +158,7 @@ struct HeroView: View {
                 Text("Import MP3 or WAV from Files")
                     .font(.system(size: 12, design: .rounded))
                     .foregroundStyle(EPTheme.muted)
-                FrequencyBars(bands: audio.bands)
+                FrequencyBars(feed: audio.spectrum)
                     .frame(height: 72)
                     .padding(.horizontal, 10)
             }
@@ -468,7 +468,7 @@ struct RemoteView: View {
             .epPanel(radius: 120)
             .padding(.horizontal, 34)
 
-            FrequencyBars(bands: audio.bands, compact: true)
+            FrequencyBars(feed: audio.spectrum, compact: true)
                 .frame(height: 54)
                 .padding(12)
                 .epPanel(radius: 16)
@@ -494,7 +494,7 @@ struct MiniPlayerView: View {
                 TrackArtwork(url: store.artworkURL(for: track), size: 42)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.displayTitle).font(.system(size: 12, weight: .bold, design: .rounded)).lineLimit(1)
-                    FrequencyBars(bands: audio.bands, compact: true).frame(height: 18)
+                    FrequencyBars(feed: audio.spectrum, compact: true).frame(height: 18)
                 }
                 Spacer()
                 Button { model.previous() } label: { Image(systemName: "backward.fill") }

@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import CryptoKit
 
 @MainActor
 final class LibraryStore: ObservableObject {
@@ -54,16 +55,21 @@ final class LibraryStore: ObservableObject {
     }
 
     func importAudio(urls: [URL]) {
+        // Content identity, not filenames: identical reimports are no-ops.
+        var known = Set(tracks.compactMap { try? audioDigest(mediaURL(for: $0)) })
         for source in urls {
             let scoped = source.startAccessingSecurityScopedResource()
             defer { if scoped { source.stopAccessingSecurityScopedResource() } }
             do {
+                let digest = try audioDigest(source)
+                guard !known.contains(digest) else { continue }
                 let safeName = uniqueFilename(for: source.lastPathComponent, in: mediaDirectory)
                 let destination = mediaDirectory.appendingPathComponent(safeName)
                 try fileManager.copyItem(at: source, to: destination)
                 let title = source.deletingPathExtension().lastPathComponent
                 let item = EPTrack(localFilename: safeName, title: title)
                 tracks.append(item)
+                known.insert(digest)
                 queue.append(item.id)
                 if selectedTrackID == nil { selectedTrackID = item.id }
             } catch {
@@ -186,6 +192,16 @@ final class LibraryStore: ObservableObject {
         }
         if let selectedTrackID, !queue.contains(selectedTrackID) { queue.insert(selectedTrackID, at: 0) }
         if snapshot.queueSchema == nil { save() }
+    }
+
+    private func audioDigest(_ url: URL) throws -> SHA256.Digest {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize()
     }
 
     private func uniqueFilename(for proposed: String, in directory: URL) -> String {
