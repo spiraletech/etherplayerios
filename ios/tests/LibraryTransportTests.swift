@@ -106,5 +106,21 @@ struct LibraryTransportTests {
         let replacementLease = try missingRestored.playbackLease(for: missingRestored.track(id: missingID)!)
         let replacementBytes = try replacementLease.coordinatedRead { try Data(contentsOf: $0) }
         check(replacementBytes == Data("replacement".utf8) && tryFileCount(missingRestored.mediaDirectory) == 1, "Relink restores identity without copying")
+        // The store's commit step receives the already-normalized bytes.
+        let cover = Data("normalized-cover-fixture".utf8)
+        var previousCover: URL?
+        var replacementsOK = true
+        for _ in 0..<10 {
+            try missingRestored.saveArtwork(cover, for: missingID)
+            let current = missingRestored.artworkURL(for: missingRestored.track(id: missingID)!)!
+            let persisted = try Data(contentsOf: current)
+            replacementsOK = replacementsOK && persisted == cover && tryFileCount(missingRestored.artworkDirectory) == 1
+            if let previousCover { replacementsOK = replacementsOK && !FileManager.default.fileExists(atPath: previousCover.path) }
+            previousCover = current
+        }
+        check(replacementsOK, "Repeated artwork commits retain exactly one derivative")
+        let coverReload = LibraryStore(documentsDirectory: linkDocs)
+        check(coverReload.artworkURL(for: coverReload.track(id: missingID)!) == previousCover, "Latest artwork survives relaunch")
+        check(coverReload.track(id: missingID)?.isLinked == true && tryFileCount(coverReload.mediaDirectory) == 1, "Artwork replacement leaves audio references unchanged")
     }
 }

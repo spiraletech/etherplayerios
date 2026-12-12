@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 // with a subdued, blurred extension of the same photograph.
 enum ArtworkFitter {
     static let side = 1024
+    private static let blurContext = CIContext(options: [.useSoftwareRenderer: false])
 
     static func rect(width: CGFloat, height: CGFloat, side: CGFloat, fill: Bool = false) -> CGRect {
         guard width.isFinite, height.isFinite, side.isFinite, width > 0, height > 0, side > 0 else { return .zero }
@@ -58,7 +59,7 @@ enum ArtworkFitter {
                 let blurred = input.clampedToExtent()
                     .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 32.0])
                     .cropped(to: input.extent)
-                if let soft = CIContext(options: [.useSoftwareRenderer: false]).createCGImage(blurred, from: input.extent) {
+                if let soft = blurContext.createCGImage(blurred, from: input.extent) {
                     canvas.draw(soft, in: square)
                 }
             }

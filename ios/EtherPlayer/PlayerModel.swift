@@ -1,6 +1,7 @@
 import Foundation
 import MediaPlayer
 import UIKit
+import UniformTypeIdentifiers
 
 @MainActor
 final class PlayerModel: ObservableObject {
@@ -9,6 +10,10 @@ final class PlayerModel: ObservableObject {
     private var loadedTrackID: UUID?
     private var playbackLease: EPFileLease?
     @Published var playbackError: String?
+    @Published private(set) var artworkPending: Set<UUID> = []
+    @Published private(set) var artworkMessages: [UUID: String] = [:]
+    private var artworkGate = ArtworkRequestGate()
+    private let artworkWorker = DispatchQueue(label: "com.ethertech.etherplayer.artwork", qos: .userInitiated)
 
     @Published var screen: EPScreen = .hero
     @Published var browseMode: EPBrowseMode = .music
@@ -48,6 +53,8 @@ final class PlayerModel: ObservableObject {
     }
 
     func removeFromLibrary(_ id: UUID) {
+        cancelArtwork(for: id)
+        artworkMessages.removeValue(forKey: id)
         if loadedTrackID == id {
             audio.unload()
             playbackLease = nil
@@ -122,18 +129,66 @@ final class PlayerModel: ObservableObject {
         if store.selectedTrackID == track.id { updateNowPlaying() }
     }
 
-    func importArtwork(_ url: URL, for id: UUID) {
-        do {
-            try store.importArtwork(url: url, for: id)
-            if store.selectedTrackID == id { updateNowPlaying() }
-        } catch { playbackError = "Artwork could not be imported. " + error.localizedDescription }
+    func cancelArtwork(for id: UUID) {
+        artworkGate.cancel(for: id)
+        artworkPending.remove(id)
+        artworkMessages.removeValue(forKey: id)
     }
 
-    func importArtwork(_ data: Data, for id: UUID) {
+    func importArtwork(_ selection: ArtworkSelection, for id: UUID) {
+        guard store.track(id: id) != nil else { return }
+        let token = artworkGate.begin(for: id)
+        artworkPending.insert(id)
+        artworkMessages.removeValue(forKey: id)
+        let worker = artworkWorker
+        let complete: (Result<Data, Error>) -> Void = { [weak self] result in
+            DispatchQueue.main.async { [weak self] in
+                self?.finishArtwork(result, for: id, token: token)
+            }
+        }
+        switch selection {
+        case .file(let lease):
+            worker.async {
+                complete(autoreleasepool {
+                    Result { try lease.coordinatedRead { try ArtworkFitter.normalize(url: $0) } }
+                })
+            }
+        case .photo(let provider):
+            guard let type = provider.registeredTypeIdentifiers.first(where: {
+                UTType($0)?.conforms(to: .image) == true
+            }) else {
+                complete(.failure(CocoaError(.fileReadCorruptFile)))
+                return
+            }
+            provider.loadDataRepresentation(forTypeIdentifier: type) { data, error in
+                guard let data else {
+                    complete(.failure(error ?? CocoaError(.fileReadUnknown)))
+                    return
+                }
+                worker.async {
+                    complete(autoreleasepool { Result { try ArtworkFitter.normalize(data: data) } })
+                }
+            }
+        }
+        // Even if the system provider never responds, no permanent busy state.
+        // A subsequent selection can supersede this request immediately.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            guard let self, self.artworkGate.finish(for: id, token: token) else { return }
+            self.artworkPending.remove(id)
+            self.artworkMessages[id] = "Photo or file took too long. Choose it again."
+        }
+    }
+
+    private func finishArtwork(_ result: Result<Data, Error>, for id: UUID, token: UUID) {
+        guard artworkGate.finish(for: id, token: token) else { return }
+        artworkPending.remove(id)
         do {
-            try store.importArtwork(data: data, for: id)
+            try store.saveArtwork(result.get(), for: id)
             if store.selectedTrackID == id { updateNowPlaying() }
-        } catch { playbackError = "Photo could not be imported. " + error.localizedDescription }
+        } catch {
+            artworkMessages[id] = "Artwork unavailable. " + error.localizedDescription
+        }
     }
 
     func updateNowPlaying() {

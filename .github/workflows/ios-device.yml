@@ -35,6 +35,10 @@ jobs:
         run: |
           swiftc -swift-version 5 ios/EtherPlayer/ArtworkFitter.swift ios/tests/ArtworkFitterTests.swift -o /tmp/etherplayer-artwork-tests
           /tmp/etherplayer-artwork-tests
+      - name: Test artwork request lifecycle and repeated replacement
+        run: |
+          swiftc -swift-version 5 ios/EtherPlayer/ArtworkRequestGate.swift ios/tests/ArtworkRequestGateTests.swift -o /tmp/etherplayer-artwork-request-tests
+          /tmp/etherplayer-artwork-request-tests
       - name: Compile unsigned iPhone app
         run: |
           set -euo pipefail

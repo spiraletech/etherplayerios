@@ -241,7 +241,8 @@ final class LibraryStore: ObservableObject {
         try saveArtwork(ArtworkFitter.normalize(data: data), for: trackID)
     }
 
-    private func saveArtwork(_ data: Data, for trackID: UUID) throws {
+    // Accept only the normalized derivative from the artwork pipeline.
+    func saveArtwork(_ data: Data, for trackID: UUID) throws {
         guard let idx = index(of: trackID) else { throw CocoaError(.fileNoSuchFile) }
         let previous = tracks[idx].artworkFilename
         let name = "\(trackID.uuidString)-\(UUID().uuidString).jpg"
