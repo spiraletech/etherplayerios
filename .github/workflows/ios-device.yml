@@ -1,0 +1,44 @@
+name: EtherPlayer iPhone ARM64
+on:
+  push:
+    branches: [main, build/iphone-arm64]
+    paths: ['ios/**', '.github/workflows/ios-device.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-device:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate icons and project
+        run: |
+          bash ios/tools/make_icons.sh
+          cd ios
+          xcodegen generate
+      - name: Compile unsigned iPhone app
+        run: |
+          set -euo pipefail
+          xcodebuild -project ios/EtherPlayer.xcodeproj -scheme EtherPlayer -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath ios/build ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      - name: Verify device binary and package IPA
+        run: |
+          set -euo pipefail
+          APP=ios/build/Build/Products/Release-iphoneos/EtherPlayer.app
+          test -f "$APP/EtherPlayer"
+          xcrun lipo -verify_arch arm64 "$APP/EtherPlayer"
+          xcrun vtool -show-build "$APP/EtherPlayer" | tee device-platform.txt
+          grep -Eq 'platform[[:space:]]+IOS$' device-platform.txt
+          mkdir -p staging/Payload dist
+          ditto "$APP" staging/Payload/EtherPlayer.app
+          (cd staging && /usr/bin/zip -qry ../dist/EtherPlayer-iOS-arm64-unsigned.ipa Payload)
+          unzip -t dist/EtherPlayer-iOS-arm64-unsigned.ipa
+          shasum -a 256 dist/EtherPlayer-iOS-arm64-unsigned.ipa > dist/SHA256.txt
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: EtherPlayer-iOS-arm64-unsigned
+          path: dist/
+          if-no-files-found: error
