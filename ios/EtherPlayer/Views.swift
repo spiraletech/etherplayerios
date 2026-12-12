@@ -100,7 +100,7 @@ struct HeroView: View {
             .padding(.top, 4)
         }
         .fileImporter(isPresented: $importingMusic, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { store.importAudio(urls: urls) }
+            if case .success(let urls) = result { model.importAudio(urls: urls) }
         }
     }
 
@@ -290,7 +290,7 @@ struct TrackRow: View {
         .contextMenu {
             Button("Play Next", systemImage: "text.insert") { model.playNext(track) }
             Button("Edit Metadata", systemImage: "gearshape") { model.openSettings(for: track) }
-            Button("Remove from Library", systemImage: "trash", role: .destructive) { store.removeFromLibrary(track.id) }
+            Button("Remove from Library", systemImage: "trash", role: .destructive) { model.removeFromLibrary(track.id) }
         }
     }
 }

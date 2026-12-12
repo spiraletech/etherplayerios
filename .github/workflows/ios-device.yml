@@ -23,6 +23,10 @@ jobs:
         run: |
           swiftc ios/EtherPlayer/SpectrumEnvelope.swift ios/tests/SpectrumEnvelopeTests.swift -o /tmp/etherplayer-envelope-tests
           /tmp/etherplayer-envelope-tests
+      - name: Test library and transport regression cases
+        run: |
+          swiftc -swift-version 5 ios/EtherPlayer/Models.swift ios/EtherPlayer/LibraryStore.swift ios/tests/LibraryTransportTests.swift -o /tmp/etherplayer-transport-tests
+          /tmp/etherplayer-transport-tests
       - name: Compile unsigned iPhone app
         run: |
           set -euo pipefail

@@ -151,8 +151,8 @@ final class AudioEngine: ObservableObject {
     }
 
     func load(url: URL, autoplay: Bool = true) throws {
-        player.stop()
         let opened = try AVAudioFile(forReading: url)
+        player.stop()
         file = opened
         sampleRate = opened.processingFormat.sampleRate
         duration = Double(opened.length) / sampleRate
@@ -182,6 +182,16 @@ final class AudioEngine: ObservableObject {
     }
 
     func toggle() { isPlaying ? pause() : play() }
+
+    func unload() {
+        player.stop()
+        file = nil
+        startFrame = 0
+        position = 0
+        duration = 0
+        isPlaying = false
+        finishSent = false
+    }
 
     func stop() {
         player.stop()
@@ -219,15 +229,14 @@ final class AudioEngine: ObservableObject {
 
     private func tick() {
         guard file != nil else { return }
-        let seconds = Double(currentFrame()) / sampleRate
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.position = min(self.duration, seconds)
-            if self.isPlaying, self.duration > 0, self.position >= self.duration - 0.08, !self.finishSent {
-                self.finishSent = true
-                self.isPlaying = false
-                self.onFinished?()
-            }
+        // Timer is installed on the main run loop. Do not queue stale position
+        // updates that can land after a manual Next/Previous transition.
+        guard isPlaying else { return }
+        position = min(duration, Double(currentFrame()) / sampleRate)
+        if duration > 0, position >= duration - 0.08, !finishSent {
+            finishSent = true
+            isPlaying = false
+            onFinished?()
         }
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 @MainActor
 final class LibraryStore: ObservableObject {
@@ -10,18 +11,22 @@ final class LibraryStore: ObservableObject {
         var tracks: [EPTrack]
         var queue: [UUID]
         var selectedTrackID: UUID?
+        var queueSchema: Int? = nil
     }
 
     private let fileManager = FileManager.default
 
-    init() {
+    private let documentsOverride: URL?
+
+    init(documentsDirectory: URL? = nil) {
+        self.documentsOverride = documentsDirectory
         try? fileManager.createDirectory(at: mediaDirectory, withIntermediateDirectories: true)
         try? fileManager.createDirectory(at: artworkDirectory, withIntermediateDirectories: true)
         load()
     }
 
     var documentsDirectory: URL {
-        fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
+        documentsOverride ?? fileManager.urls(for: .documentDirectory, in: .userDomainMask).first!
     }
 
     var mediaDirectory: URL { documentsDirectory.appendingPathComponent("EtherPlayerMedia", isDirectory: true) }
@@ -59,8 +64,8 @@ final class LibraryStore: ObservableObject {
                 let title = source.deletingPathExtension().lastPathComponent
                 let item = EPTrack(localFilename: safeName, title: title)
                 tracks.append(item)
-                if queue.isEmpty { queue.append(item.id) }
-                selectedTrackID = item.id
+                queue.append(item.id)
+                if selectedTrackID == nil { selectedTrackID = item.id }
             } catch {
                 print("EtherPlayer import failed: \(error)")
             }
@@ -86,9 +91,10 @@ final class LibraryStore: ObservableObject {
     }
 
     func playTrack(_ id: UUID, enqueueRest: Bool = true) {
+        guard index(of: id) != nil else { return }
         selectedTrackID = id
-        if enqueueRest, let idx = index(of: id) {
-            queue = Array(tracks[idx...].map(\.id))
+        if enqueueRest {
+            queue = tracks.map(\.id)
         } else if !queue.contains(id) {
             queue.append(id)
         }
@@ -96,11 +102,12 @@ final class LibraryStore: ObservableObject {
     }
 
     func playNext(_ id: UUID) {
-        if queue.isEmpty {
-            queue = [id]
-        } else if let current = selectedTrackID, let currentQueueIndex = queue.firstIndex(of: current) {
-            queue.removeAll(where: { $0 == id })
-            queue.insert(id, at: min(currentQueueIndex + 1, queue.count))
+        guard index(of: id) != nil, id != selectedTrackID else { return }
+        queue.removeAll { $0 == id }
+        if let current = selectedTrackID {
+            if !queue.contains(current) { queue.insert(current, at: 0) }
+            let currentIndex = queue.firstIndex(of: current)!
+            queue.insert(id, at: currentIndex + 1)
         } else {
             queue.insert(id, at: 0)
         }
@@ -120,7 +127,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func moveQueue(from source: IndexSet, to destination: Int) {
-        let indexes = source.sorted()
+        let indexes = source.sorted().filter { queue.indices.contains($0) }
         let moving = indexes.map { queue[$0] }
         for index in indexes.reversed() { queue.remove(at: index) }
         let removedBefore = indexes.filter { $0 < destination }.count
@@ -130,10 +137,10 @@ final class LibraryStore: ObservableObject {
     }
 
     func removeQueue(at offsets: IndexSet) {
-        let removedIDs = offsets.compactMap { queue.indices.contains($0) ? queue[$0] : nil }
-        for index in offsets.sorted(by: >) where queue.indices.contains(index) { queue.remove(at: index) }
-        if let selected = selectedTrackID, removedIDs.contains(selected), !queue.contains(selected) {
-            selectedTrackID = queue.first
+        // Removing upcoming items must not change the identity of sounding audio.
+        // Keep the current item as the transport anchor.
+        for index in offsets.sorted(by: >) where queue.indices.contains(index) {
+            if queue[index] != selectedTrackID { queue.remove(at: index) }
         }
         save()
     }
@@ -156,7 +163,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func save() {
-        let snapshot = Snapshot(tracks: tracks, queue: queue, selectedTrackID: selectedTrackID)
+        let snapshot = Snapshot(tracks: tracks, queue: queue, selectedTrackID: selectedTrackID, queueSchema: 1)
         do {
             let data = try JSONEncoder().encode(snapshot)
             try data.write(to: snapshotURL, options: .atomic)
@@ -170,8 +177,15 @@ final class LibraryStore: ObservableObject {
               let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
         tracks = snapshot.tracks.filter { fileManager.fileExists(atPath: mediaURL(for: $0).path) }
         let valid = Set(tracks.map(\.id))
-        queue = snapshot.queue.filter { valid.contains($0) }
+        var seen = Set<UUID>()
+        queue = snapshot.queue.filter { valid.contains($0) && seen.insert($0).inserted }
         selectedTrackID = snapshot.selectedTrackID.flatMap { valid.contains($0) ? $0 : nil } ?? queue.first ?? tracks.first?.id
+        // One-time repair of legacy truncated queues; preserve explicit edits thereafter.
+        if snapshot.queueSchema == nil {
+            queue += tracks.map(\.id).filter { seen.insert($0).inserted }
+        }
+        if let selectedTrackID, !queue.contains(selectedTrackID) { queue.insert(selectedTrackID, at: 0) }
+        if snapshot.queueSchema == nil { save() }
     }
 
     private func uniqueFilename(for proposed: String, in directory: URL) -> String {

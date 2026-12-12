@@ -6,6 +6,7 @@ import UIKit
 final class PlayerModel: ObservableObject {
     let store = LibraryStore()
     let audio = AudioEngine()
+    private var loadedTrackID: UUID?
 
     @Published var screen: EPScreen = .hero
     @Published var browseMode: EPBrowseMode = .music
@@ -22,9 +23,10 @@ final class PlayerModel: ObservableObject {
     var editingTrack: EPTrack? { store.track(id: editingTrackID ?? store.selectedTrackID) }
 
     func play(_ track: EPTrack, enqueueRest: Bool = true) {
-        store.playTrack(track.id, enqueueRest: enqueueRest)
         do {
             try audio.load(url: store.mediaURL(for: track), autoplay: true)
+            loadedTrackID = track.id
+            store.playTrack(track.id, enqueueRest: enqueueRest)
             updateNowPlaying()
         } catch {
             print("EtherPlayer playback failed: \(error)")
@@ -36,9 +38,37 @@ final class PlayerModel: ObservableObject {
         play(track, enqueueRest: enqueueRest)
     }
 
-    func togglePlayback() {
-        audio.toggle()
+    func importAudio(urls: [URL]) {
+        store.importAudio(urls: urls)
+        if loadedTrackID == nil { updateNowPlaying() }
+    }
+
+    func removeFromLibrary(_ id: UUID) {
+        if loadedTrackID == id {
+            audio.unload()
+            loadedTrackID = nil
+        }
+        store.removeFromLibrary(id)
         updateNowPlaying()
+    }
+
+    func togglePlayback() {
+        if audio.isPlaying {
+            audio.pause()
+        } else {
+            resumePlayback()
+            return
+        }
+        updateNowPlaying()
+    }
+
+    func resumePlayback() {
+        if let track = currentTrack, loadedTrackID != track.id {
+            play(track, enqueueRest: false)
+        } else {
+            audio.play()
+            updateNowPlaying()
+        }
     }
 
     func next() {
@@ -47,7 +77,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func previous() {
-        if audio.position > 3 {
+        if loadedTrackID == store.selectedTrackID, audio.position > 3 {
             audio.seek(to: 0)
             updateNowPlaying()
             return
@@ -57,6 +87,7 @@ final class PlayerModel: ObservableObject {
     }
 
     func seek(to seconds: Double) {
+        guard loadedTrackID != nil, loadedTrackID == store.selectedTrackID else { return }
         audio.seek(to: seconds)
         updateNowPlaying()
     }
@@ -101,7 +132,7 @@ final class PlayerModel: ObservableObject {
     private func configureRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.audio.play(); self?.updateNowPlaying() }
+            Task { @MainActor in self?.resumePlayback() }
             return .success
         }
         center.pauseCommand.addTarget { [weak self] _ in
