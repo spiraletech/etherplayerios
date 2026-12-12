@@ -102,7 +102,7 @@ struct FrequencyBars: View {
 
     var body: some View {
         SpectrumCanvas(spectrum: SpectrumFrame(bands), compact: compact)
-            .animation(reduceMotion ? nil : .linear(duration: 0.065), value: bands)
+            .animation(reduceMotion ? nil : .linear(duration: 0.012), value: bands)
             .accessibilityLabel("Live frequency analyzer")
     }
 }

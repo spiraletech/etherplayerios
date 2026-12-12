@@ -7,6 +7,9 @@ final class FFTAnalyzer {
     private let log2Size = vDSP_Length(11)
     private var setup: FFTSetup?
     private var window: [Float]
+    private var history = [Float](repeating: 0, count: 2048)
+    private var writeIndex = 0
+    private var previousRate: Double = 0
 
     init() {
         setup = vDSP_create_fftsetup(log2Size, FFTRadix(kFFTRadix2))
@@ -23,10 +26,25 @@ final class FFTAnalyzer {
             return [Float](repeating: 0, count: 72)
         }
 
+        // Keep the original 2048-point frequency resolution while accepting
+        // smaller hops. If the OS delivers a larger buffer, use its newest samples.
+        let rate = buffer.format.sampleRate
+        if previousRate != rate {
+            history = [Float](repeating: 0, count: size)
+            writeIndex = 0
+            previousRate = rate
+        }
+        let count = Int(buffer.frameLength)
+        guard count > 0 else { return [Float](repeating: 0, count: 72) }
+        let start = max(0, count - size)
+        for i in start..<count {
+            history[writeIndex] = channel[i * buffer.stride]
+            writeIndex = (writeIndex + 1) & (size - 1)
+        }
         var samples = [Float](repeating: 0, count: size)
-        let count = min(Int(buffer.frameLength), size)
-        for i in 0..<count { samples[i] = channel[i] }
-        vDSP_vmul(samples, 1, window, 1, &samples, 1, vDSP_Length(size))
+        for i in 0..<size {
+            samples[i] = history[(writeIndex + i) & (size - 1)] * window[i]
+        }
 
         var real = [Float](repeating: 0, count: size / 2)
         var imag = [Float](repeating: 0, count: size / 2)
@@ -66,6 +84,32 @@ final class FFTAnalyzer {
     }
 }
 
+// Latest-frame mailbox: bounded UI work, no waiting on the audio tap.
+// A contended write may drop a visual frame; it never blocks playback.
+private final class SpectrumMailbox {
+    private let lock = NSLock()
+    private var latest: [Float]?
+    private var scheduled = false
+
+    func submit(_ frame: [Float], deliver: @escaping ([Float]) -> Void) {
+        guard lock.try() else { return }
+        latest = frame
+        let needsDispatch = !scheduled
+        scheduled = true
+        lock.unlock()
+        guard needsDispatch else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let frame = self.latest
+            self.latest = nil
+            self.scheduled = false
+            self.lock.unlock()
+            if let frame { deliver(frame) }
+        }
+    }
+}
+
 final class AudioEngine: ObservableObject {
     @Published private(set) var isPlaying = false
     @Published private(set) var position: Double = 0
@@ -80,6 +124,9 @@ final class AudioEngine: ObservableObject {
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
     private let analyzer = FFTAnalyzer()
+    private let spectrumMailbox = SpectrumMailbox()
+    // Owned by the serial audio tap, never read or written by the UI.
+    private var tapSpectrum = [Float](repeating: 0, count: 72)
     private var file: AVAudioFile?
     private var startFrame: AVAudioFramePosition = 0
     private var sampleRate: Double = 44_100
@@ -186,24 +233,21 @@ final class AudioEngine: ObservableObject {
 
     private func installAnalyzerTap() {
         let mixer = engine.mainMixerNode
-        mixer.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, _ in
+        mixer.installTap(onBus: 0, bufferSize: 512, format: nil) { [weak self] buffer, _ in
             guard let self else { return }
             let next = self.analyzer.analyze(buffer)
-            // Time-based ballistics are independent of sample rate / tap buffer size.
-            let elapsed = min(0.20, max(0.005, Double(buffer.frameLength) / max(1, buffer.format.sampleRate)))
-            let attack = Float(1 - exp(-elapsed / 0.035))
-            let release = Float(1 - exp(-elapsed / 0.150))
-            DispatchQueue.main.async {
-                guard self.bands.count == next.count else { self.bands = next; return }
-                var smoothed = self.bands
-                for i in next.indices {
-                    let target = next[i].isFinite ? min(1, max(0, next[i])) : 0
-                    let blend = target > smoothed[i] ? attack : release
-                    let value = smoothed[i] + (target - smoothed[i]) * blend
-                    smoothed[i] = value < 0.001 ? 0 : value
-                }
-                // Publish one coherent snapshot, never 72 intermediate arrays.
-                if smoothed != self.bands { self.bands = smoothed }
+            let elapsed = min(0.25, max(0.001, Double(buffer.frameLength) / max(1, buffer.format.sampleRate)))
+            let attack = Float(1 - exp(-elapsed / 0.008))
+            let release = Float(1 - exp(-elapsed / 0.055))
+            for i in next.indices {
+                let target = next[i].isFinite ? min(1, max(0, next[i])) : 0
+                let blend = target > self.tapSpectrum[i] ? attack : release
+                let value = self.tapSpectrum[i] + (target - self.tapSpectrum[i]) * blend
+                self.tapSpectrum[i] = value < 0.001 ? 0 : value
+            }
+            self.spectrumMailbox.submit(self.tapSpectrum) { [weak self] latest in
+                guard let self, latest != self.bands else { return }
+                self.bands = latest
             }
         }
     }
