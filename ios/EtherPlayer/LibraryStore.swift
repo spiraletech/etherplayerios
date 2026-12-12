@@ -7,12 +7,15 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var tracks: [EPTrack] = []
     @Published private(set) var queue: [UUID] = []
     @Published var selectedTrackID: UUID?
+    @Published private(set) var linkedFolders: [EPLinkedFolder] = []
+    @Published private(set) var importNotice: String?
 
     private struct Snapshot: Codable {
         var tracks: [EPTrack]
         var queue: [UUID]
         var selectedTrackID: UUID?
         var queueSchema: Int? = nil
+        var linkedFolders: [EPLinkedFolder]? = nil
     }
 
     private let fileManager = FileManager.default
@@ -54,29 +57,178 @@ final class LibraryStore: ObservableObject {
         queue.compactMap { id in tracks.first(where: { $0.id == id }) }
     }
 
-    func importAudio(urls: [URL]) {
-        // Content identity, not filenames: identical reimports are no-ops.
-        var known = Set(tracks.compactMap { try? audioDigest(mediaURL(for: $0)) })
+    func playbackLease(for track: EPTrack) throws -> EPFileLease {
+        if let folderID = track.folderID, let relative = track.relativePath {
+            guard let folder = linkedFolders.first(where: { $0.id == folderID }),
+                  !relative.hasPrefix("/"), !relative.split(separator: "/").contains("..") else {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+            let root = try EPFileLease.resolve(folder.bookmark)
+            return EPFileLease(url: root.appendingPathComponent(relative), scopeURL: root)
+        }
+        if let bookmark = track.fileBookmark {
+            return EPFileLease(url: try EPFileLease.resolve(bookmark))
+        }
+        return EPFileLease(url: mediaURL(for: track))
+    }
+
+    private func indexDigests() -> [String: UUID] {
+        var known: [String: UUID] = [:]
+        for i in tracks.indices {
+            if tracks[i].contentDigest == nil,
+               let lease = try? playbackLease(for: tracks[i]),
+               let digest = try? lease.coordinatedRead({ try audioDigest($0) }) {
+                tracks[i].contentDigest = digest
+            }
+            if let digest = tracks[i].contentDigest, known[digest] == nil { known[digest] = tracks[i].id }
+        }
+        return known
+    }
+
+    func importAudio(urls: [URL], copyOffline: Bool = false) {
+        var known = indexDigests()
+        var added = 0, skipped = 0, failed = 0
         for source in urls {
-            let scoped = source.startAccessingSecurityScopedResource()
-            defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+            let lease = EPFileLease(url: source)
             do {
-                let digest = try audioDigest(source)
-                guard !known.contains(digest) else { continue }
-                let safeName = uniqueFilename(for: source.lastPathComponent, in: mediaDirectory)
-                let destination = mediaDirectory.appendingPathComponent(safeName)
-                try fileManager.copyItem(at: source, to: destination)
-                let title = source.deletingPathExtension().lastPathComponent
-                let item = EPTrack(localFilename: safeName, title: title)
-                tracks.append(item)
-                known.insert(digest)
-                queue.append(item.id)
-                if selectedTrackID == nil { selectedTrackID = item.id }
+                if try register(lease: lease, folderID: nil, relative: nil, copyOffline: copyOffline, known: &known) {
+                    added += 1
+                } else { skipped += 1 }
             } catch {
+                failed += 1
                 print("EtherPlayer import failed: \(error)")
             }
         }
         save()
+        importNotice = "\(added) added or updated • \(skipped) already present • \(failed) unavailable"
+    }
+
+    private func register(lease: EPFileLease, folderID: UUID?, relative: String?, copyOffline: Bool,
+                          known: inout [String: UUID]) throws -> Bool {
+        let source = lease.url
+        let digest = try lease.coordinatedRead { try audioDigest($0) }
+        if let id = known[digest], let idx = index(of: id) {
+            // Explicit offline action may promote a linked item to an owned copy.
+            // UUID, metadata and queue position are preserved.
+            if copyOffline, tracks[idx].isLinked {
+                let name = try copyMedia(lease)
+                tracks[idx].localFilename = name
+                tracks[idx].fileBookmark = nil
+                tracks[idx].folderID = nil
+                tracks[idx].relativePath = nil
+                return true
+            }
+            return false
+        }
+        var item = EPTrack(localFilename: source.lastPathComponent,
+                           title: source.deletingPathExtension().lastPathComponent)
+        item.contentDigest = digest
+        if copyOffline {
+            item.localFilename = try copyMedia(lease)
+        } else if let folderID, let relative {
+            item.folderID = folderID
+            item.relativePath = relative
+        } else {
+            item.fileBookmark = try EPFileLease.bookmark(source)
+        }
+        tracks.append(item)
+        known[digest] = item.id
+        queue.append(item.id)
+        if selectedTrackID == nil { selectedTrackID = item.id }
+        return true
+    }
+
+    private func copyMedia(_ lease: EPFileLease) throws -> String {
+        let name = uniqueFilename(for: lease.url.lastPathComponent, in: mediaDirectory)
+        let destination = mediaDirectory.appendingPathComponent(name)
+        try lease.coordinatedRead { try fileManager.copyItem(at: $0, to: destination) }
+        return name
+    }
+
+    func linkFolder(_ url: URL) {
+        let lease = EPFileLease(url: url)
+        do {
+            let bookmark = try EPFileLease.bookmark(lease.url)
+            if let idx = linkedFolders.firstIndex(where: {
+                (try? EPFileLease.resolve($0.bookmark).standardizedFileURL) == url.standardizedFileURL
+            }) {
+                linkedFolders[idx].bookmark = bookmark
+            } else {
+                linkedFolders.append(EPLinkedFolder(name: url.lastPathComponent, bookmark: bookmark))
+            }
+            save()
+            refreshLinkedFolders()
+        } catch { importNotice = "Folder could not be linked: \(error.localizedDescription)" }
+    }
+
+    func refreshLinkedFolders() {
+        guard !linkedFolders.isEmpty else { return }
+        var known = indexDigests()
+        var added = 0, failed = 0
+        let audioExtensions: Set<String> = ["wav","wave","mp3","m4a","aac","aif","aiff","aifc","caf","flac","alac","mp4"]
+        for folder in linkedFolders {
+            do {
+                let root = try EPFileLease.resolve(folder.bookmark)
+                let rootLease = EPFileLease(url: root)
+                // Keep the root grant open across traversal and file reads.
+                let candidates: [URL] = try rootLease.coordinatedRead { directory in
+                    guard let enumerator = fileManager.enumerator(at: directory,
+                        includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+                        options: [.skipsHiddenFiles, .skipsPackageDescendants]) else {
+                        throw CocoaError(.fileReadNoSuchFile)
+                    }
+                    return enumerator.compactMap { entry -> URL? in
+                        guard let url = entry as? URL,
+                              audioExtensions.contains(url.pathExtension.lowercased()),
+                              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                              values.isRegularFile == true, values.isSymbolicLink != true else { return nil }
+                        return url
+                    }.sorted { $0.path < $1.path }
+                }
+                let prefix = root.standardizedFileURL.path + "/"
+                let existingPaths = Set(tracks.filter { $0.folderID == folder.id }.compactMap(\.relativePath))
+                for url in candidates {
+                    let path = url.standardizedFileURL.path
+                    guard path.hasPrefix(prefix) else { continue }
+                    let relative = String(path.dropFirst(prefix.count))
+                    guard !existingPaths.contains(relative), !folder.excludedPaths.contains(relative) else { continue }
+                    do {
+                        let lease = EPFileLease(url: url, scopeURL: rootLease.url)
+                        if try register(lease: lease, folderID: folder.id, relative: relative,
+                                        copyOffline: false, known: &known) { added += 1 }
+                    } catch { failed += 1 }
+                }
+                withExtendedLifetime(rootLease) {}
+            } catch { failed += 1 }
+        }
+        save()
+        if added > 0 || failed > 0 { importNotice = "Folder refresh: \(added) new • \(failed) unavailable" }
+    }
+
+    func relink(_ id: UUID, to url: URL) throws {
+        guard let idx = index(of: id), tracks[idx].isLinked else { return }
+        let lease = EPFileLease(url: url)
+        let digest = try lease.coordinatedRead { try audioDigest($0) }
+        // Explicit relink is a replacement of the selected reference, not an import.
+        if let other = tracks.first(where: { $0.id != id && $0.contentDigest == digest }) {
+            throw NSError(domain: "ETHERLINK", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "This file is already linked as " + other.displayTitle])
+        }
+        let bookmark = try EPFileLease.bookmark(url)
+        excludeFolderPath(for: tracks[idx])
+        tracks[idx].fileBookmark = bookmark
+        tracks[idx].folderID = nil
+        tracks[idx].relativePath = nil
+        tracks[idx].contentDigest = digest
+        tracks[idx].localFilename = url.lastPathComponent
+        save()
+    }
+
+    private func excludeFolderPath(for track: EPTrack) {
+        if let folderID = track.folderID, let relative = track.relativePath,
+           let idx = linkedFolders.firstIndex(where: { $0.id == folderID }) {
+            linkedFolders[idx].excludedPaths.insert(relative)
+        }
     }
 
     func importArtwork(url: URL, for trackID: UUID) {
@@ -153,14 +305,23 @@ final class LibraryStore: ObservableObject {
 
     func updateMetadata(_ updated: EPTrack) {
         guard let idx = index(of: updated.id) else { return }
-        tracks[idx] = updated
+        // Metadata edits must not restore outdated storage pointers from a draft.
+        var merged = updated
+        merged.localFilename = tracks[idx].localFilename
+        merged.fileBookmark = tracks[idx].fileBookmark
+        merged.folderID = tracks[idx].folderID
+        merged.relativePath = tracks[idx].relativePath
+        merged.contentDigest = tracks[idx].contentDigest
+        merged.artworkFilename = tracks[idx].artworkFilename
+        tracks[idx] = merged
         save()
     }
 
     func removeFromLibrary(_ id: UUID) {
         guard let idx = index(of: id) else { return }
         let doomed = tracks[idx]
-        try? fileManager.removeItem(at: mediaURL(for: doomed))
+        if doomed.isLinked { excludeFolderPath(for: doomed) }
+        else { try? fileManager.removeItem(at: mediaURL(for: doomed)) }
         if let art = artworkURL(for: doomed) { try? fileManager.removeItem(at: art) }
         tracks.remove(at: idx)
         queue.removeAll(where: { $0 == id })
@@ -169,7 +330,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func save() {
-        let snapshot = Snapshot(tracks: tracks, queue: queue, selectedTrackID: selectedTrackID, queueSchema: 1)
+        let snapshot = Snapshot(tracks: tracks, queue: queue, selectedTrackID: selectedTrackID, queueSchema: 1, linkedFolders: linkedFolders)
         do {
             let data = try JSONEncoder().encode(snapshot)
             try data.write(to: snapshotURL, options: .atomic)
@@ -181,7 +342,9 @@ final class LibraryStore: ObservableObject {
     private func load() {
         guard let data = try? Data(contentsOf: snapshotURL),
               let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
-        tracks = snapshot.tracks.filter { fileManager.fileExists(atPath: mediaURL(for: $0).path) }
+        linkedFolders = snapshot.linkedFolders ?? []
+        // Missing linked originals remain in the library for relinking.
+        tracks = snapshot.tracks.filter { $0.isLinked || fileManager.fileExists(atPath: mediaURL(for: $0).path) }
         let valid = Set(tracks.map(\.id))
         var seen = Set<UUID>()
         queue = snapshot.queue.filter { valid.contains($0) && seen.insert($0).inserted }
@@ -194,14 +357,14 @@ final class LibraryStore: ObservableObject {
         if snapshot.queueSchema == nil { save() }
     }
 
-    private func audioDigest(_ url: URL) throws -> SHA256.Digest {
+    private func audioDigest(_ url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
         while let chunk = try handle.read(upToCount: 256 * 1024), !chunk.isEmpty {
             hasher.update(data: chunk)
         }
-        return hasher.finalize()
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private func uniqueFilename(for proposed: String, in directory: URL) -> String {

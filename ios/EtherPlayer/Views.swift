@@ -5,6 +5,7 @@ struct RootView: View {
     @EnvironmentObject var model: PlayerModel
     @EnvironmentObject var store: LibraryStore
     @EnvironmentObject var audio: AudioEngine
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -31,6 +32,13 @@ struct RootView: View {
             }
         }
         .tint(EPTheme.gold)
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { store.refreshLinkedFolders() }
+        }
+        .alert("ETHERLINK", isPresented: Binding(get: { model.playbackError != nil },
+                                                set: { if !$0 { model.playbackError = nil } })) {
+            Button("OK", role: .cancel) { model.playbackError = nil }
+        } message: { Text(model.playbackError ?? "") }
     }
 
     private var header: some View {
@@ -87,20 +95,44 @@ struct HeroView: View {
     @EnvironmentObject var store: LibraryStore
     @EnvironmentObject var audio: AudioEngine
     @State private var importingMusic = false
+    @State private var importMode = 0
 
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 16) {
                 device
-                Button("ADD MUSIC") { importingMusic = true }
-                    .buttonStyle(GoldCapsuleButtonStyle())
-                    .padding(.bottom, 18)
+                Menu {
+                    Button("Link Audio Files", systemImage: "link") { importMode = 0; importingMusic = true }
+                    Button("Link Music Folder", systemImage: "folder") { importMode = 1; importingMusic = true }
+                    Button("Add Offline Copy", systemImage: "square.and.arrow.down") { importMode = 2; importingMusic = true }
+                    if !store.linkedFolders.isEmpty {
+                        Button("Refresh Linked Folders", systemImage: "arrow.clockwise") { store.refreshLinkedFolders() }
+                    }
+                } label: {
+                    Text("ADD MUSIC").font(.system(size: 13, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white).padding(.horizontal, 18).padding(.vertical, 12)
+                        .background(EPTheme.panel).clipShape(Capsule())
+                        .overlay(Capsule().stroke(EPTheme.border, lineWidth: 1))
+                }
+                if let notice = store.importNotice {
+                    Text(notice).font(.system(size: 10, design: .rounded))
+                        .foregroundStyle(EPTheme.muted)
+                }
+                if !store.linkedFolders.isEmpty {
+                    Text("ETHERLINK // \(store.linkedFolders.count) linked folder(s)")
+                        .font(.system(size: 9, design: .monospaced)).foregroundStyle(EPTheme.gold)
+                }
             }
             .padding(.horizontal, 18)
             .padding(.top, 4)
         }
-        .fileImporter(isPresented: $importingMusic, allowedContentTypes: [.audio], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { model.importAudio(urls: urls) }
+        .fileImporter(isPresented: $importingMusic,
+                      allowedContentTypes: importMode == 1 ? [.folder] : [.audio],
+                      allowsMultipleSelection: importMode != 1) { result in
+            if case .success(let urls) = result {
+                if importMode == 1, let folder = urls.first { store.linkFolder(folder) }
+                else { model.importAudio(urls: urls, copyOffline: importMode == 2) }
+            }
         }
     }
 
@@ -271,6 +303,7 @@ struct TrackRow: View {
     @EnvironmentObject var model: PlayerModel
     @EnvironmentObject var store: LibraryStore
     let track: EPTrack
+    @State private var relinking = false
 
     var body: some View {
         Button { model.play(track) } label: {
@@ -290,7 +323,13 @@ struct TrackRow: View {
         .contextMenu {
             Button("Play Next", systemImage: "text.insert") { model.playNext(track) }
             Button("Edit Metadata", systemImage: "gearshape") { model.openSettings(for: track) }
+            if track.isLinked {
+                Button("Relink File", systemImage: "link") { relinking = true }
+            }
             Button("Remove from Library", systemImage: "trash", role: .destructive) { model.removeFromLibrary(track.id) }
+        }
+        .fileImporter(isPresented: $relinking, allowedContentTypes: [.audio]) { result in
+            if case .success(let url) = result { model.relink(track.id, to: url) }
         }
     }
 }

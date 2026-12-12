@@ -7,6 +7,8 @@ final class PlayerModel: ObservableObject {
     let store = LibraryStore()
     let audio = AudioEngine()
     private var loadedTrackID: UUID?
+    private var playbackLease: EPFileLease?
+    @Published var playbackError: String?
 
     @Published var screen: EPScreen = .hero
     @Published var browseMode: EPBrowseMode = .music
@@ -24,12 +26,14 @@ final class PlayerModel: ObservableObject {
 
     func play(_ track: EPTrack, enqueueRest: Bool = true) {
         do {
-            try audio.load(url: store.mediaURL(for: track), autoplay: true)
+            let lease = try store.playbackLease(for: track)
+            try lease.coordinatedRead { try audio.load(url: $0, autoplay: true) }
+            playbackLease = lease
             loadedTrackID = track.id
             store.playTrack(track.id, enqueueRest: enqueueRest)
             updateNowPlaying()
         } catch {
-            print("EtherPlayer playback failed: \(error)")
+            playbackError = "Unable to play \(track.displayTitle). Check that the original file is available, or use Relink File. \(error.localizedDescription)"
         }
     }
 
@@ -38,18 +42,31 @@ final class PlayerModel: ObservableObject {
         play(track, enqueueRest: enqueueRest)
     }
 
-    func importAudio(urls: [URL]) {
-        store.importAudio(urls: urls)
+    func importAudio(urls: [URL], copyOffline: Bool = false) {
+        store.importAudio(urls: urls, copyOffline: copyOffline)
         if loadedTrackID == nil { updateNowPlaying() }
     }
 
     func removeFromLibrary(_ id: UUID) {
         if loadedTrackID == id {
             audio.unload()
+            playbackLease = nil
             loadedTrackID = nil
         }
         store.removeFromLibrary(id)
         updateNowPlaying()
+    }
+
+    func relink(_ id: UUID, to url: URL) {
+        do {
+            try store.relink(id, to: url)
+            if loadedTrackID == id {
+                audio.unload()
+                playbackLease = nil
+                loadedTrackID = nil
+            }
+            updateNowPlaying()
+        } catch { playbackError = error.localizedDescription }
     }
 
     func togglePlayback() {

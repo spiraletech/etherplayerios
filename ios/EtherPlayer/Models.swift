@@ -22,6 +22,13 @@ struct EPTrack: Codable, Identifiable, Hashable {
     var bpm: String = ""
     var comment: String = ""
     var artworkFilename: String? = nil
+    // Missing fields decode as nil for all pre-ETHERLINK libraries.
+    var fileBookmark: Data? = nil
+    var folderID: UUID? = nil
+    var relativePath: String? = nil
+    var contentDigest: String? = nil
+
+    var isLinked: Bool { fileBookmark != nil || folderID != nil }
 
     var displayTitle: String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -32,4 +39,11 @@ struct EPTrack: Codable, Identifiable, Hashable {
         let trimmed = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "unknown artist" : trimmed
     }
+}
+
+struct EPLinkedFolder: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var bookmark: Data
+    var excludedPaths: Set<String> = []
 }
